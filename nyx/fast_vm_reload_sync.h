@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include "qemu/typedefs.h"
 
 typedef enum FastReloadRequest {
     REQUEST_VOID,
@@ -8,6 +9,7 @@ typedef enum FastReloadRequest {
     /* create snapshots */
     REQUEST_SAVE_SNAPSHOT_PRE,
     REQUEST_SAVE_SNAPSHOT_ROOT,
+    REQUEST_SAVE_SNAPSHOT_ROOT_CONTINUE,
     REQUEST_SAVE_SNAPSHOT_TMP,
 
     /* create snapshot and fix RIP (- sizeof(vmcall)) */
@@ -45,11 +47,15 @@ typedef struct fast_vm_reload_sync_s {
     bool              debug_mode;
     FastReloadMode    mode;
     FastReloadRequest current_request;
+    CPUState         *request_cpu;
 } fast_vm_reload_sync_t;
 
 
 fast_vm_reload_sync_t *init_fast_vm_reload_sync(void);
 void request_fast_vm_reload(fast_vm_reload_sync_t *self, FastReloadRequest request);
+void request_fast_vm_reload_deferred(fast_vm_reload_sync_t *self,
+                                     FastReloadRequest      request,
+                                     CPUState              *cpu);
 bool reload_request_exists(fast_vm_reload_sync_t *self);
 bool check_if_relood_request_exists_pre(fast_vm_reload_sync_t *self);
 bool check_if_relood_request_exists_post(fast_vm_reload_sync_t *self);

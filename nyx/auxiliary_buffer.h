@@ -36,6 +36,8 @@ along with QEMU-PT.  If not, see <http://www.gnu.org/licenses/>.
 #define CONFIG_SIZE 512
 #define STATE_SIZE  512
 #define MISC_SIZE   4096 - (HEADER_SIZE + CAP_SIZE + CONFIG_SIZE + STATE_SIZE)
+#define PMB_NYX_EXECUTOR_RESULT_EVENT_TAIL_MAX 16
+#define PMB_NYX_EXECUTOR_RESULT_DMESG_EXCERPT_MAX 1408
 
 #define ADD_PADDING(max, type) uint8_t type##_padding[max - sizeof(type)]
 
@@ -125,7 +127,11 @@ typedef struct auxilary_buffer_result_s {
     uint32_t runtime_usec;
     uint32_t runtime_sec;
 
-    /* more to come */
+    uint8_t pmb_checkpoint_seen;
+    uint8_t pmb_checkpoint_kind;
+    uint16_t pmb_checkpoint_count;
+    uint32_t pmb_checkpoint_id_hash;
+    uint32_t pmb_checkpoint_level_hash;
 } __attribute__((packed)) auxilary_buffer_result_t;
 
 typedef struct auxilary_buffer_misc_s {
@@ -133,6 +139,21 @@ typedef struct auxilary_buffer_misc_s {
     uint8_t  data;
     /* non yet */
 } __attribute__((packed)) auxilary_buffer_misc_t;
+
+typedef struct pmb_nyx_pmbd_event_record_s {
+    uint64_t seq;
+    uint64_t object;
+    uint64_t object_cookie;
+    uint64_t arg0;
+    uint64_t arg1;
+    uint32_t cpu;
+    uint32_t pid;
+    uint32_t tid;
+    uint32_t actor_id;
+    uint32_t site_id;
+    uint32_t event_type;
+    uint32_t flags;
+} __attribute__((packed)) pmb_nyx_pmbd_event_record_t;
 
 typedef struct auxilary_buffer_s {
     auxilary_buffer_header_t header;
@@ -191,6 +212,41 @@ void set_abort_reason_auxiliary_buffer(auxilary_buffer_t *auxilary_buffer,
                                        uint32_t           len);
 
 void set_tmp_snapshot_created(auxilary_buffer_t *auxilary_buffer, uint8_t value);
+void set_pmb_checkpoint_result(auxilary_buffer_t *auxilary_buffer,
+                               uint8_t kind,
+                               uint32_t checkpoint_id_hash,
+                               uint32_t level_hash);
+void set_pmb_executor_result(auxilary_buffer_t *auxilary_buffer,
+                             uint8_t status,
+                             uint16_t action_count,
+                             uint16_t observed_count,
+                             uint16_t planned_count,
+                             uint16_t failed_count,
+                             uint16_t unsupported_count,
+                             uint32_t program_hash,
+                             uint32_t action_set_hash,
+                             uint32_t tracefs_available,
+                             uint32_t trace_start_ok,
+                             uint32_t trace_stop_ok,
+                             uint32_t trace_bytes,
+                             uint32_t trace_lines,
+                             uint32_t trace_hash,
+                             uint32_t pmbd_debugfs_available,
+                             uint32_t pmbd_event_count,
+                             uint32_t pmbd_events_hash,
+                             uint32_t dmesg_available,
+                             uint32_t dmesg_bytes,
+                             uint32_t dmesg_hash,
+                             uint32_t artifact_count,
+                             uint32_t observation_ingested,
+	                             uint16_t pmbd_event_tail_count,
+	                             uint16_t pmbd_event_tail_total_count,
+	                             uint32_t pmbd_event_tail_hash,
+	                             const pmb_nyx_pmbd_event_record_t *pmbd_event_tail,
+	                             uint16_t dmesg_excerpt_len,
+	                             uint16_t dmesg_excerpt_truncated,
+	                             uint32_t dmesg_excerpt_hash,
+	                             const char *dmesg_excerpt);
 
 void set_cap_agent_trace_bitmap(auxilary_buffer_t *auxilary_buffer, bool value);
 void set_cap_agent_ijon_trace_bitmap(auxilary_buffer_t *auxilary_buffer, bool value);

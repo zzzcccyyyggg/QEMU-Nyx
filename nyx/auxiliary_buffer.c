@@ -320,6 +320,153 @@ void set_tmp_snapshot_created(auxilary_buffer_t *auxilary_buffer, uint8_t value)
     VOLATILE_WRITE_8(auxilary_buffer->result.tmp_snapshot_created, value);
 }
 
+void set_pmb_checkpoint_result(auxilary_buffer_t *auxilary_buffer,
+                               uint8_t kind,
+                               uint32_t checkpoint_id_hash,
+                               uint32_t level_hash)
+{
+    uint16_t count = 0;
+
+    VOLATILE_READ_16(count, auxilary_buffer->result.pmb_checkpoint_count);
+    VOLATILE_WRITE_8(auxilary_buffer->result.pmb_checkpoint_seen, 1);
+    VOLATILE_WRITE_8(auxilary_buffer->result.pmb_checkpoint_kind, kind);
+    VOLATILE_WRITE_16(auxilary_buffer->result.pmb_checkpoint_count, count + 1);
+    VOLATILE_WRITE_32(auxilary_buffer->result.pmb_checkpoint_id_hash,
+                      checkpoint_id_hash);
+    VOLATILE_WRITE_32(auxilary_buffer->result.pmb_checkpoint_level_hash,
+                      level_hash);
+}
+
+typedef struct pmb_executor_misc_result_s {
+    uint8_t  magic[8];
+    uint16_t version;
+    uint16_t size;
+    uint8_t  seen;
+    uint8_t  status;
+    uint16_t action_count;
+    uint16_t observed_count;
+    uint16_t planned_count;
+    uint16_t failed_count;
+    uint16_t unsupported_count;
+    uint32_t program_hash;
+    uint32_t action_set_hash;
+    uint32_t tracefs_available;
+    uint32_t trace_start_ok;
+    uint32_t trace_stop_ok;
+    uint32_t trace_bytes;
+    uint32_t trace_lines;
+    uint32_t trace_hash;
+    uint32_t pmbd_debugfs_available;
+    uint32_t pmbd_event_count;
+    uint32_t pmbd_events_hash;
+    uint32_t dmesg_available;
+    uint32_t dmesg_bytes;
+    uint32_t dmesg_hash;
+    uint32_t artifact_count;
+    uint32_t observation_ingested;
+    uint16_t pmbd_event_tail_count;
+    uint16_t pmbd_event_tail_total_count;
+	    uint32_t pmbd_event_tail_hash;
+	    pmb_nyx_pmbd_event_record_t
+	        pmbd_event_tail[PMB_NYX_EXECUTOR_RESULT_EVENT_TAIL_MAX];
+	    uint16_t dmesg_excerpt_len;
+	    uint16_t dmesg_excerpt_truncated;
+	    uint32_t dmesg_excerpt_hash;
+	    char dmesg_excerpt[PMB_NYX_EXECUTOR_RESULT_DMESG_EXCERPT_MAX];
+	} __attribute__((packed)) pmb_executor_misc_result_t;
+
+void set_pmb_executor_result(auxilary_buffer_t *auxilary_buffer,
+                             uint8_t status,
+                             uint16_t action_count,
+                             uint16_t observed_count,
+                             uint16_t planned_count,
+                             uint16_t failed_count,
+                             uint16_t unsupported_count,
+                             uint32_t program_hash,
+                             uint32_t action_set_hash,
+                             uint32_t tracefs_available,
+                             uint32_t trace_start_ok,
+                             uint32_t trace_stop_ok,
+                             uint32_t trace_bytes,
+                             uint32_t trace_lines,
+                             uint32_t trace_hash,
+                             uint32_t pmbd_debugfs_available,
+                             uint32_t pmbd_event_count,
+                             uint32_t pmbd_events_hash,
+                             uint32_t dmesg_available,
+                             uint32_t dmesg_bytes,
+                             uint32_t dmesg_hash,
+                             uint32_t artifact_count,
+                             uint32_t observation_ingested,
+	                             uint16_t pmbd_event_tail_count,
+	                             uint16_t pmbd_event_tail_total_count,
+	                             uint32_t pmbd_event_tail_hash,
+	                             const pmb_nyx_pmbd_event_record_t *pmbd_event_tail,
+	                             uint16_t dmesg_excerpt_len,
+	                             uint16_t dmesg_excerpt_truncated,
+	                             uint32_t dmesg_excerpt_hash,
+	                             const char *dmesg_excerpt)
+	{
+	    pmb_executor_misc_result_t record;
+	    uint16_t event_count = pmbd_event_tail_count;
+	    uint16_t excerpt_len = dmesg_excerpt_len;
+	    uint32_t misc_data_size_value;
+	    uint32_t record_size;
+
+	    if (event_count > PMB_NYX_EXECUTOR_RESULT_EVENT_TAIL_MAX) {
+	        event_count = PMB_NYX_EXECUTOR_RESULT_EVENT_TAIL_MAX;
+	    }
+	    if (excerpt_len > PMB_NYX_EXECUTOR_RESULT_DMESG_EXCERPT_MAX) {
+	        excerpt_len = PMB_NYX_EXECUTOR_RESULT_DMESG_EXCERPT_MAX;
+	    }
+	    memset((void *)&record, 0, sizeof(record));
+	    memcpy(record.magic, "PMBNYXER", sizeof(record.magic));
+	    record.version           = 3;
+    record.size              = sizeof(record);
+    record.seen              = 1;
+    record.status            = status;
+    record.action_count      = action_count;
+    record.observed_count    = observed_count;
+    record.planned_count     = planned_count;
+    record.failed_count      = failed_count;
+    record.unsupported_count = unsupported_count;
+    record.program_hash      = program_hash;
+    record.action_set_hash   = action_set_hash;
+    record.tracefs_available = tracefs_available;
+    record.trace_start_ok    = trace_start_ok;
+    record.trace_stop_ok     = trace_stop_ok;
+    record.trace_bytes       = trace_bytes;
+    record.trace_lines       = trace_lines;
+    record.trace_hash        = trace_hash;
+    record.pmbd_debugfs_available = pmbd_debugfs_available;
+    record.pmbd_event_count       = pmbd_event_count;
+    record.pmbd_events_hash       = pmbd_events_hash;
+    record.dmesg_available        = dmesg_available;
+    record.dmesg_bytes            = dmesg_bytes;
+    record.dmesg_hash             = dmesg_hash;
+    record.artifact_count         = artifact_count;
+    record.observation_ingested   = observation_ingested;
+    record.pmbd_event_tail_count       = event_count;
+    record.pmbd_event_tail_total_count = pmbd_event_tail_total_count;
+    record.pmbd_event_tail_hash        = pmbd_event_tail_hash;
+	    if (pmbd_event_tail != NULL && event_count > 0) {
+	        memcpy(record.pmbd_event_tail, pmbd_event_tail,
+	               sizeof(record.pmbd_event_tail[0]) * event_count);
+	    }
+	    record.dmesg_excerpt_len       = excerpt_len;
+	    record.dmesg_excerpt_truncated = dmesg_excerpt_truncated;
+	    record.dmesg_excerpt_hash      = dmesg_excerpt_hash;
+	    if (dmesg_excerpt != NULL && excerpt_len > 0) {
+	        memcpy(record.dmesg_excerpt, dmesg_excerpt, excerpt_len);
+	    }
+
+	    misc_data_size_value = misc_data_size();
+    record_size = MIN((uint32_t)sizeof(record), misc_data_size_value);
+    VOLATILE_WRITE_16(auxilary_buffer->misc.len, record_size);
+    volatile_memcpy((void *)&auxilary_buffer->misc.data, (void *)&record,
+                    record_size);
+}
+
 void set_cap_agent_trace_bitmap(auxilary_buffer_t *auxilary_buffer, bool value)
 {
     VOLATILE_WRITE_8(auxilary_buffer->capabilites.agent_trace_bitmap, value);

@@ -469,6 +469,9 @@ void *fast_reload_get_physmem_shadow_ptr(fast_reload_t *self, uint64_t physaddr)
 void fast_reload_blacklist_page(fast_reload_t *self, uint64_t physaddr)
 {
     assert(self->blocklist);
+    if (snapshot_page_blocklist_check_phys_addr(self->blocklist, physaddr)) {
+        return;
+    }
     snapshot_page_blocklist_add(self->blocklist, physaddr);
 }
 

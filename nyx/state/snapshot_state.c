@@ -137,8 +137,17 @@ void deserialize_state(const char *filename_prefix)
             root_snapshot.cap_coverage_bitmap_size;
 
         assert(apply_capabilities(qemu_get_cpu(0)));
-        remap_payload_buffer(nyx_global_state->payload_buffer,
-                             ((CPUState *)qemu_get_cpu(0)));
+        /*
+         * PMB-Nyx can create a semantic root snapshot without using Nyx's
+         * shared input buffer. In that case there is no guest payload mapping
+         * to restore, and remapping address 0 would abort during load=on.
+         */
+        if (nyx_global_state->payload_buffer &&
+            nyx_global_state->parent_cr3)
+        {
+            remap_payload_buffer(nyx_global_state->payload_buffer,
+                                 ((CPUState *)qemu_get_cpu(0)));
+        }
 
         /* makes sure that we are allowed to enter the fuzzing loop */
         nyx_global_state->get_host_config_done  = true;

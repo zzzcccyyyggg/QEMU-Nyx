@@ -55,6 +55,12 @@ along with QEMU-PT.  If not, see <http://www.gnu.org/licenses/>.
 bool hypercall_enabled = false;
 static bool init_state = true;
 
+static void pmb_nyx_host_marker(const char *message)
+{
+    fprintf(stderr, "[PMB-NYX-HOST] %s\n", message);
+    fflush(stderr);
+}
+
 void skip_init(void)
 {
     init_state = false;
@@ -86,17 +92,142 @@ void hypercall_commit_filter(void)
 
 bool setup_snapshot_once = false;
 
+#define PMB_NYX_CHECKPOINT_MAGIC "PMBNYXCP"
+#define PMB_NYX_CHECKPOINT_VERSION 1
+#define PMB_NYX_EXECUTOR_RESULT_MAGIC "PMBNYXER"
+#define PMB_NYX_EXECUTOR_RESULT_VERSION 1
+#define PMB_NYX_EXECUTOR_RESULT_REQUEST_V1_SIZE 108
+#define PMB_NYX_EXECUTOR_RESULT_REQUEST_V2_SIZE 1204
+#define PMB_NYX_EXECUTOR_RESULT_DMESG_HEADER_SIZE 8
+#define PMB_NYX_EXECUTOR_RESULT_REQUEST_V3_SIZE \
+    (PMB_NYX_EXECUTOR_RESULT_REQUEST_V2_SIZE + \
+     PMB_NYX_EXECUTOR_RESULT_DMESG_HEADER_SIZE + \
+     PMB_NYX_EXECUTOR_RESULT_DMESG_EXCERPT_MAX)
+#define PMB_NYX_EVENT_MAGIC "PMBNYXEV"
+#define PMB_NYX_EVENT_VERSION 1
+#define PMB_NYX_EVENT_REQUEST_V1_SIZE 88
+
+enum pmb_nyx_checkpoint_kind {
+    PMB_NYX_CHECKPOINT_KIND_EVENT = 0,
+    PMB_NYX_CHECKPOINT_KIND_ROOT  = 1,
+    PMB_NYX_CHECKPOINT_KIND_TMP   = 2,
+};
+
+enum pmb_nyx_checkpoint_status {
+    PMB_NYX_CHECKPOINT_STATUS_OK              = 0,
+    PMB_NYX_CHECKPOINT_STATUS_INVALID         = 1,
+    PMB_NYX_CHECKPOINT_STATUS_UNSUPPORTED     = 2,
+    PMB_NYX_CHECKPOINT_STATUS_AGENT_NOT_READY = 3,
+    PMB_NYX_CHECKPOINT_STATUS_ROOT_MISSING    = 4,
+};
+
+typedef struct pmb_nyx_checkpoint_request_s {
+    uint8_t  magic[8];
+    uint32_t version;
+    uint32_t size;
+    uint32_t kind;
+    uint32_t flags;
+    char     checkpoint_id[64];
+    char     level[64];
+} __attribute__((packed)) pmb_nyx_checkpoint_request_t;
+
+typedef struct pmb_nyx_executor_result_request_s {
+    uint8_t  magic[8];
+    uint32_t version;
+    uint32_t size;
+    uint32_t flags;
+    uint32_t status;
+    uint32_t action_count;
+    uint32_t observed_count;
+    uint32_t planned_count;
+    uint32_t failed_count;
+    uint32_t unsupported_count;
+    uint32_t program_hash;
+    uint32_t action_set_hash;
+    uint32_t tracefs_available;
+    uint32_t trace_start_ok;
+    uint32_t trace_stop_ok;
+    uint32_t trace_bytes;
+    uint32_t trace_lines;
+    uint32_t trace_hash;
+    uint32_t pmbd_debugfs_available;
+    uint32_t pmbd_event_count;
+    uint32_t pmbd_events_hash;
+    uint32_t dmesg_available;
+    uint32_t dmesg_bytes;
+    uint32_t dmesg_hash;
+    uint32_t artifact_count;
+    uint32_t observation_ingested;
+    uint16_t pmbd_event_tail_count;
+    uint16_t pmbd_event_tail_total_count;
+	    uint32_t pmbd_event_tail_hash;
+	    pmb_nyx_pmbd_event_record_t
+	        pmbd_event_tail[PMB_NYX_EXECUTOR_RESULT_EVENT_TAIL_MAX];
+	    uint16_t dmesg_excerpt_len;
+	    uint16_t dmesg_excerpt_truncated;
+	    uint32_t dmesg_excerpt_hash;
+	    char dmesg_excerpt[PMB_NYX_EXECUTOR_RESULT_DMESG_EXCERPT_MAX];
+	} __attribute__((packed)) pmb_nyx_executor_result_request_t;
+
+typedef struct pmb_nyx_event_request_s {
+    uint8_t  magic[8];
+    uint32_t version;
+    uint32_t size;
+    uint32_t flags;
+    uint64_t seq;
+    uint64_t object;
+    uint64_t object_cookie;
+    uint64_t arg0;
+    uint64_t arg1;
+    uint32_t cpu;
+    uint32_t pid;
+    uint32_t tid;
+    uint32_t actor_id;
+    uint32_t site_id;
+    uint32_t event_type;
+    uint32_t event_flags;
+} __attribute__((packed)) pmb_nyx_event_request_t;
+
+typedef struct pmb_nyx_event_snapshot_config_s {
+    bool     parsed;
+    bool     enabled;
+    bool     once;
+    bool     done;
+    bool     has_site_id;
+    bool     has_event_type;
+    uint32_t site_id;
+    uint32_t event_type;
+} pmb_nyx_event_snapshot_config_t;
+
+static pmb_nyx_event_snapshot_config_t pmb_nyx_event_snapshot_config;
+
+static void pmb_nyx_enable_pt_after_root(CPUState *cpu)
+{
+    if (GET_GLOBAL_STATE()->nyx_pt &&
+        GET_GLOBAL_STATE()->cap_compile_time_tracing == false) {
+        for (int i = 0; i < INTEL_PT_MAX_RANGES; i++) {
+            if (GET_GLOBAL_STATE()->pt_ip_filter_configured[i]) {
+                pt_enable_ip_filtering(cpu, i, true, false);
+            }
+        }
+        pt_init_decoder(cpu);
+    }
+}
+
 
 bool handle_hypercall_kafl_next_payload(struct kvm_run *run,
                                         CPUState       *cpu,
                                         uint64_t        hypercall_arg)
 {
     nyx_trace();
+    pmb_nyx_host_marker("NEXT_PAYLOAD_ENTER");
 
     if (hypercall_enabled) {
         if (init_state) {
+            pmb_nyx_host_marker("NEXT_PAYLOAD_INIT_SYNC_START");
             set_state_auxiliary_result_buffer(GET_GLOBAL_STATE()->auxilary_buffer, 2);
             synchronization_lock();
+            pmb_nyx_host_marker("NEXT_PAYLOAD_INIT_SYNC_DONE");
 
         } else {
             if (GET_GLOBAL_STATE()->set_agent_config_done == false) {
@@ -105,30 +236,29 @@ bool handle_hypercall_kafl_next_payload(struct kvm_run *run,
             }
 
             if (!setup_snapshot_once) {
+                pmb_nyx_host_marker("NEXT_PAYLOAD_SAVE_ROOT_START");
                 coverage_bitmap_reset();
                 request_fast_vm_reload(GET_GLOBAL_STATE()->reload_state,
                                        REQUEST_SAVE_SNAPSHOT_ROOT_FIX_RIP);
+                pmb_nyx_host_marker("NEXT_PAYLOAD_SAVE_ROOT_DONE");
                 setup_snapshot_once = true;
 
                 /* At this point we need to check if PT mode is enabled
                  * and configured. Otherwise, libxdc_init() will fail.
                  */
-                if(GET_GLOBAL_STATE()->nyx_pt && GET_GLOBAL_STATE()->cap_compile_time_tracing == false) {
-                    for (int i = 0; i < INTEL_PT_MAX_RANGES; i++) {
-                        if (GET_GLOBAL_STATE()->pt_ip_filter_configured[i]) {
-                            pt_enable_ip_filtering(cpu, i, true, false);
-                        }
-                    }
-                    pt_init_decoder(cpu);
-                }
+                pmb_nyx_enable_pt_after_root(cpu);
+                pmb_nyx_host_marker("NEXT_PAYLOAD_LOAD_ROOT_START");
                 request_fast_vm_reload(GET_GLOBAL_STATE()->reload_state,
                                        REQUEST_LOAD_SNAPSHOT_ROOT);
+                pmb_nyx_host_marker("NEXT_PAYLOAD_LOAD_ROOT_DONE");
 
                 GET_GLOBAL_STATE()->in_fuzzing_mode = true;
                 set_state_auxiliary_result_buffer(GET_GLOBAL_STATE()->auxilary_buffer,
                                                   3);
             } else {
+                pmb_nyx_host_marker("NEXT_PAYLOAD_SYNC_LOCK_START");
                 synchronization_lock();
+                pmb_nyx_host_marker("NEXT_PAYLOAD_SYNC_LOCK_DONE");
                 reset_timeout_detector(&GET_GLOBAL_STATE()->timeout_detector);
                 GET_GLOBAL_STATE()->in_fuzzing_mode = true;
 
@@ -136,6 +266,7 @@ bool handle_hypercall_kafl_next_payload(struct kvm_run *run,
             }
         }
     }
+    pmb_nyx_host_marker("NEXT_PAYLOAD_EXIT_FALSE");
     return false;
 }
 
@@ -168,8 +299,10 @@ static void handle_hypercall_get_payload(struct kvm_run *run,
                                          uint64_t        hypercall_arg)
 {
     nyx_trace();
+    pmb_nyx_host_marker("GET_PAYLOAD_ENTER");
 
     if (is_called_in_fuzzing_mode("KVM_EXIT_KAFL_GET_PAYLOAD")) {
+        pmb_nyx_host_marker("GET_PAYLOAD_REJECTED_FUZZING_MODE");
         return;
     }
 
@@ -178,7 +311,12 @@ static void handle_hypercall_get_payload(struct kvm_run *run,
         return;
     }
 
-    if (hypercall_enabled && !setup_snapshot_once) {
+    if (hypercall_enabled &&
+        (!setup_snapshot_once ||
+         fast_reload_root_created(get_fast_reload_snapshot()))) {
+        if (setup_snapshot_once) {
+            pmb_nyx_host_marker("GET_PAYLOAD_REREGISTER_AFTER_ROOT");
+        }
         nyx_debug_p(CORE_PREFIX, "Payload Address: 0x%lx\n", hypercall_arg);
         kvm_arch_get_registers(cpu);
         CPUX86State *env               = &(X86_CPU(cpu))->env;
@@ -192,8 +330,14 @@ static void handle_hypercall_get_payload(struct kvm_run *run,
         }
 
         remap_payload_buffer(hypercall_arg, cpu);
-        set_payload_buffer(hypercall_arg);
+        if (GET_GLOBAL_STATE()->payload_buffer) {
+            GET_GLOBAL_STATE()->payload_buffer = hypercall_arg;
+        } else {
+            set_payload_buffer(hypercall_arg);
+        }
+        pmb_nyx_host_marker("GET_PAYLOAD_REGISTERED");
     }
+    pmb_nyx_host_marker("GET_PAYLOAD_EXIT");
 }
 
 static void set_return_value(CPUState *cpu, uint64_t return_value)
@@ -531,6 +675,399 @@ static void handle_hypercall_kafl_create_tmp_snapshot(struct kvm_run *run,
     } else {
         // TODO: raise an error?
     }
+}
+
+static uint64_t handle_pmb_nyx_checkpoint_root(CPUState *cpu)
+{
+    pmb_nyx_host_marker("PMB_ROOT_ENTER");
+    if (GET_GLOBAL_STATE()->set_agent_config_done == false) {
+        pmb_nyx_host_marker("PMB_ROOT_AGENT_NOT_READY");
+        return PMB_NYX_CHECKPOINT_STATUS_AGENT_NOT_READY;
+    }
+
+    if (init_state) {
+        nyx_debug_p(CORE_PREFIX, "[PMB_CHECKPOINT root] init_state=false\n");
+        init_state = false;
+        pmb_nyx_host_marker("PMB_ROOT_INIT_STATE_FALSE");
+    }
+
+    if (!setup_snapshot_once &&
+        !fast_reload_root_created(get_fast_reload_snapshot())) {
+        pmb_nyx_host_marker("PMB_ROOT_SAVE_ROOT_START");
+        coverage_bitmap_reset();
+        fprintf(stderr, "[PMB-NYX-HOST] PMB_ROOT_HYPERCALL_CPU_INDEX=%d\n",
+                cpu->cpu_index);
+        fflush(stderr);
+        request_fast_vm_reload_deferred(GET_GLOBAL_STATE()->reload_state,
+                                        REQUEST_SAVE_SNAPSHOT_ROOT_CONTINUE,
+                                        cpu);
+        pmb_nyx_host_marker("PMB_ROOT_SAVE_ROOT_DEFERRED");
+        pmb_nyx_enable_pt_after_root(cpu);
+    }
+
+    setup_snapshot_once = true;
+    set_state_auxiliary_result_buffer(GET_GLOBAL_STATE()->auxilary_buffer, 3);
+    pmb_nyx_host_marker("PMB_ROOT_EXIT_OK");
+    return PMB_NYX_CHECKPOINT_STATUS_OK;
+}
+
+static uint64_t handle_pmb_nyx_checkpoint_tmp(CPUState *cpu)
+{
+    if (GET_GLOBAL_STATE()->set_agent_config_done == false) {
+        return PMB_NYX_CHECKPOINT_STATUS_AGENT_NOT_READY;
+    }
+
+    if (!fast_reload_root_created(get_fast_reload_snapshot())) {
+        return PMB_NYX_CHECKPOINT_STATUS_ROOT_MISSING;
+    }
+
+    if (!fast_reload_tmp_created(get_fast_reload_snapshot())) {
+        pt_disable(qemu_get_cpu(0), false);
+        request_fast_vm_reload(GET_GLOBAL_STATE()->reload_state,
+                               REQUEST_SAVE_SNAPSHOT_TMP);
+    }
+
+    set_tmp_snapshot_created(GET_GLOBAL_STATE()->auxilary_buffer, 1);
+    return PMB_NYX_CHECKPOINT_STATUS_OK;
+}
+
+static uint32_t pmb_nyx_hash_text(const char *text)
+{
+    uint32_t hash = 2166136261U;
+
+    if (!text) {
+        return hash;
+    }
+    while (*text) {
+        hash ^= (uint8_t)*text;
+        hash *= 16777619U;
+        text++;
+    }
+    return hash;
+}
+
+static uint16_t pmb_nyx_clamp_u16(uint32_t value)
+{
+    return value > UINT16_MAX ? UINT16_MAX : (uint16_t)value;
+}
+
+static bool pmb_nyx_env_flag_enabled(const char *name)
+{
+    const char *value = getenv(name);
+
+    return value != NULL &&
+           (strcmp(value, "1") == 0 ||
+            g_ascii_strcasecmp(value, "true") == 0 ||
+            g_ascii_strcasecmp(value, "yes") == 0 ||
+            g_ascii_strcasecmp(value, "on") == 0);
+}
+
+static bool pmb_nyx_parse_u32_env(const char *name, uint32_t *value)
+{
+    const char *text = getenv(name);
+    char       *end  = NULL;
+    uint64_t    parsed;
+
+    if (text == NULL || *text == '\0') {
+        return false;
+    }
+    parsed = g_ascii_strtoull(text, &end, 0);
+    if (end == text || *end != '\0' || parsed > UINT32_MAX) {
+        fprintf(stderr, "[PMB-NYX-HOST] invalid %s=%s\n", name, text);
+        fflush(stderr);
+        return false;
+    }
+    *value = (uint32_t)parsed;
+    return true;
+}
+
+static void pmb_nyx_load_event_snapshot_config(void)
+{
+    uint32_t once = 1;
+
+    if (pmb_nyx_event_snapshot_config.parsed) {
+        return;
+    }
+    memset((void *)&pmb_nyx_event_snapshot_config, 0,
+           sizeof(pmb_nyx_event_snapshot_config));
+    pmb_nyx_event_snapshot_config.parsed = true;
+    pmb_nyx_event_snapshot_config.enabled =
+        pmb_nyx_env_flag_enabled("PMB_NYX_EVENT_SNAPSHOT");
+    pmb_nyx_event_snapshot_config.once = true;
+    if (pmb_nyx_parse_u32_env("PMB_NYX_EVENT_SNAPSHOT_ONCE", &once)) {
+        pmb_nyx_event_snapshot_config.once = once != 0;
+    }
+    pmb_nyx_event_snapshot_config.has_site_id =
+        pmb_nyx_parse_u32_env("PMB_NYX_EVENT_SNAPSHOT_SITE",
+                              &pmb_nyx_event_snapshot_config.site_id);
+    pmb_nyx_event_snapshot_config.has_event_type =
+        pmb_nyx_parse_u32_env("PMB_NYX_EVENT_SNAPSHOT_EVENT_TYPE",
+                              &pmb_nyx_event_snapshot_config.event_type);
+
+    if (pmb_nyx_event_snapshot_config.enabled) {
+        fprintf(stderr,
+                "[PMB-NYX-HOST] PMB_EVENT_SNAPSHOT_CONFIG enabled=1 site_filter=%u site=%u type_filter=%u type=%u once=%u\n",
+                pmb_nyx_event_snapshot_config.has_site_id ? 1 : 0,
+                pmb_nyx_event_snapshot_config.site_id,
+                pmb_nyx_event_snapshot_config.has_event_type ? 1 : 0,
+                pmb_nyx_event_snapshot_config.event_type,
+                pmb_nyx_event_snapshot_config.once ? 1 : 0);
+        fflush(stderr);
+    }
+}
+
+static bool pmb_nyx_event_snapshot_matches(
+    const pmb_nyx_pmbd_event_record_t *record)
+{
+    pmb_nyx_load_event_snapshot_config();
+    if (!pmb_nyx_event_snapshot_config.enabled) {
+        return false;
+    }
+    if (pmb_nyx_event_snapshot_config.once &&
+        pmb_nyx_event_snapshot_config.done) {
+        return false;
+    }
+    if (pmb_nyx_event_snapshot_config.has_site_id &&
+        record->site_id != pmb_nyx_event_snapshot_config.site_id) {
+        return false;
+    }
+    if (pmb_nyx_event_snapshot_config.has_event_type &&
+        record->event_type != pmb_nyx_event_snapshot_config.event_type) {
+        return false;
+    }
+    return true;
+}
+
+static void pmb_nyx_maybe_snapshot_on_pmb_event(
+    CPUState *cpu, const pmb_nyx_pmbd_event_record_t *record)
+{
+    uint64_t status;
+
+    if (!pmb_nyx_event_snapshot_matches(record)) {
+        return;
+    }
+
+    fprintf(stderr,
+            "[PMB-NYX-HOST] PMB_EVENT_SNAPSHOT_MATCH seq=%llu site=%u type=%u actor=%u "
+            "pid=%u tid=%u cpu=%u flags=%u object=0x%llx cookie=0x%llx "
+            "arg0=0x%llx arg1=0x%llx\n",
+            (unsigned long long)record->seq, record->site_id,
+            record->event_type, record->actor_id, record->pid, record->tid,
+            record->cpu, record->flags, (unsigned long long)record->object,
+            (unsigned long long)record->object_cookie,
+            (unsigned long long)record->arg0,
+            (unsigned long long)record->arg1);
+    fflush(stderr);
+
+    status = handle_pmb_nyx_checkpoint_tmp(cpu);
+    if (status == PMB_NYX_CHECKPOINT_STATUS_OK) {
+        set_pmb_checkpoint_result(
+            GET_GLOBAL_STATE()->auxilary_buffer,
+            PMB_NYX_CHECKPOINT_KIND_TMP,
+            pmb_nyx_hash_text("pmb-host-event"),
+            pmb_nyx_hash_text("pmb-event"));
+        if (pmb_nyx_event_snapshot_config.once) {
+            pmb_nyx_event_snapshot_config.done = true;
+        }
+    }
+
+    fprintf(stderr,
+            "[PMB-NYX-HOST] PMB_EVENT_SNAPSHOT_STATUS status=%llu\n",
+            (unsigned long long)status);
+    fflush(stderr);
+}
+
+static void handle_hypercall_kafl_pmb_checkpoint(struct kvm_run *run,
+                                                 CPUState       *cpu,
+                                                 uint64_t        hypercall_arg)
+{
+    pmb_nyx_checkpoint_request_t request;
+    uint64_t                     status = PMB_NYX_CHECKPOINT_STATUS_INVALID;
+
+    (void)run;
+    memset((void *)&request, 0, sizeof(request));
+    if (hypercall_arg == 0 ||
+        !read_virtual_memory(hypercall_arg, (uint8_t *)&request, sizeof(request),
+                             cpu)) {
+        set_return_value(cpu, status);
+        return;
+    }
+
+    request.checkpoint_id[sizeof(request.checkpoint_id) - 1] = '\0';
+    request.level[sizeof(request.level) - 1]                 = '\0';
+
+    if (memcmp(request.magic, PMB_NYX_CHECKPOINT_MAGIC,
+               sizeof(request.magic)) != 0 ||
+        request.version != PMB_NYX_CHECKPOINT_VERSION ||
+        request.size != sizeof(request) ||
+        request.flags != 0) {
+        set_return_value(cpu, status);
+        return;
+    }
+
+    nyx_debug_p(CORE_PREFIX,
+                "PMB_CHECKPOINT kind=%u id=%s level=%s\n",
+                request.kind, request.checkpoint_id, request.level);
+    fprintf(stderr, "[PMB-NYX-HOST] PMB_CHECKPOINT_REQUEST kind=%u id=%s level=%s\n",
+            request.kind, request.checkpoint_id, request.level);
+    fflush(stderr);
+
+    switch (request.kind) {
+    case PMB_NYX_CHECKPOINT_KIND_EVENT:
+        status = PMB_NYX_CHECKPOINT_STATUS_OK;
+        break;
+    case PMB_NYX_CHECKPOINT_KIND_ROOT:
+        status = handle_pmb_nyx_checkpoint_root(cpu);
+        break;
+    case PMB_NYX_CHECKPOINT_KIND_TMP:
+        status = handle_pmb_nyx_checkpoint_tmp(cpu);
+        break;
+    default:
+        status = PMB_NYX_CHECKPOINT_STATUS_UNSUPPORTED;
+        break;
+    }
+
+    if (status == PMB_NYX_CHECKPOINT_STATUS_OK) {
+        set_pmb_checkpoint_result(
+            GET_GLOBAL_STATE()->auxilary_buffer,
+            (uint8_t)request.kind,
+            pmb_nyx_hash_text(request.checkpoint_id),
+            pmb_nyx_hash_text(request.level));
+    }
+    set_return_value(cpu, status);
+    pmb_nyx_host_marker("PMB_CHECKPOINT_RETURN_SET");
+}
+
+static void handle_hypercall_kafl_pmb_executor_result(struct kvm_run *run,
+                                                      CPUState       *cpu,
+                                                      uint64_t        hypercall_arg)
+{
+    pmb_nyx_executor_result_request_t request;
+    uint64_t                          status = 1;
+
+    (void)run;
+    memset((void *)&request, 0, sizeof(request));
+    if (hypercall_arg == 0 ||
+        !read_virtual_memory(hypercall_arg, (uint8_t *)&request, sizeof(request),
+                             cpu)) {
+        set_return_value(cpu, status);
+        return;
+    }
+
+    if (memcmp(request.magic, PMB_NYX_EXECUTOR_RESULT_MAGIC,
+               sizeof(request.magic)) != 0 ||
+        request.version != PMB_NYX_EXECUTOR_RESULT_VERSION ||
+        request.size < PMB_NYX_EXECUTOR_RESULT_REQUEST_V1_SIZE ||
+        request.size > sizeof(request) ||
+        request.flags != 0) {
+        set_return_value(cpu, status);
+        return;
+    }
+
+    nyx_debug_p(CORE_PREFIX,
+                "PMB_EXECUTOR_RESULT status=%u actions=%u observed=%u planned=%u failed=%u\n",
+                request.status, request.action_count, request.observed_count,
+                request.planned_count, request.failed_count);
+
+    set_pmb_executor_result(
+        GET_GLOBAL_STATE()->auxilary_buffer,
+        (uint8_t)request.status,
+        pmb_nyx_clamp_u16(request.action_count),
+        pmb_nyx_clamp_u16(request.observed_count),
+        pmb_nyx_clamp_u16(request.planned_count),
+        pmb_nyx_clamp_u16(request.failed_count),
+        pmb_nyx_clamp_u16(request.unsupported_count),
+        request.program_hash,
+        request.action_set_hash,
+        request.tracefs_available,
+        request.trace_start_ok,
+        request.trace_stop_ok,
+        request.trace_bytes,
+        request.trace_lines,
+        request.trace_hash,
+        request.pmbd_debugfs_available,
+        request.pmbd_event_count,
+        request.pmbd_events_hash,
+        request.dmesg_available,
+        request.dmesg_bytes,
+        request.dmesg_hash,
+	        request.artifact_count,
+	        request.observation_ingested,
+	        request.size >= PMB_NYX_EXECUTOR_RESULT_REQUEST_V2_SIZE ?
+	            pmb_nyx_clamp_u16(request.pmbd_event_tail_count) : 0,
+	        request.size >= PMB_NYX_EXECUTOR_RESULT_REQUEST_V2_SIZE ?
+	            request.pmbd_event_tail_total_count : 0,
+	        request.size >= PMB_NYX_EXECUTOR_RESULT_REQUEST_V2_SIZE ?
+	            request.pmbd_event_tail_hash : 0,
+	        request.size >= PMB_NYX_EXECUTOR_RESULT_REQUEST_V2_SIZE ?
+	            request.pmbd_event_tail : NULL,
+	        request.size >= PMB_NYX_EXECUTOR_RESULT_REQUEST_V3_SIZE ?
+	            request.dmesg_excerpt_len : 0,
+	        request.size >= PMB_NYX_EXECUTOR_RESULT_REQUEST_V3_SIZE ?
+	            request.dmesg_excerpt_truncated : 0,
+	        request.size >= PMB_NYX_EXECUTOR_RESULT_REQUEST_V3_SIZE ?
+	            request.dmesg_excerpt_hash : 0,
+	        request.size >= PMB_NYX_EXECUTOR_RESULT_REQUEST_V3_SIZE ?
+	            request.dmesg_excerpt : NULL);
+    status = 0;
+    set_return_value(cpu, status);
+}
+
+static void handle_hypercall_kafl_pmb_event(struct kvm_run *run,
+                                            CPUState       *cpu,
+                                            uint64_t        hypercall_arg)
+{
+    pmb_nyx_event_request_t      request;
+    pmb_nyx_pmbd_event_record_t record;
+    uint64_t                    status = 1;
+
+    (void)run;
+    memset((void *)&request, 0, sizeof(request));
+    memset((void *)&record, 0, sizeof(record));
+    if (hypercall_arg == 0 ||
+        !read_virtual_memory(hypercall_arg, (uint8_t *)&request, sizeof(request),
+                             cpu)) {
+        set_return_value(cpu, status);
+        return;
+    }
+
+    if (memcmp(request.magic, PMB_NYX_EVENT_MAGIC, sizeof(request.magic)) != 0 ||
+        request.version != PMB_NYX_EVENT_VERSION ||
+        request.size < PMB_NYX_EVENT_REQUEST_V1_SIZE ||
+        request.size > sizeof(request) ||
+        request.flags != 0) {
+        set_return_value(cpu, status);
+        return;
+    }
+
+    record.seq           = request.seq;
+    record.object        = request.object;
+    record.object_cookie = request.object_cookie;
+    record.arg0          = request.arg0;
+    record.arg1          = request.arg1;
+    record.cpu           = request.cpu;
+    record.pid           = request.pid;
+    record.tid           = request.tid;
+    record.actor_id      = request.actor_id;
+    record.site_id       = request.site_id;
+    record.event_type    = request.event_type;
+    record.flags         = request.event_flags;
+
+    fprintf(stderr,
+            "[PMB-NYX-HOST] PMB_EVENT seq=%llu site=%u type=%u actor=%u "
+            "pid=%u tid=%u cpu=%u flags=%u object=0x%llx cookie=0x%llx "
+            "arg0=0x%llx arg1=0x%llx\n",
+            (unsigned long long)record.seq, record.site_id, record.event_type,
+            record.actor_id, record.pid, record.tid, record.cpu, record.flags,
+            (unsigned long long)record.object,
+            (unsigned long long)record.object_cookie,
+            (unsigned long long)record.arg0,
+            (unsigned long long)record.arg1);
+    fflush(stderr);
+
+    pmb_nyx_maybe_snapshot_on_pmb_event(cpu, &record);
+    status = 0;
+    set_return_value(cpu, status);
 }
 
 static void handle_hypercall_kafl_panic_extended(struct kvm_run *run,
@@ -996,6 +1533,18 @@ int handle_kafl_hypercall(struct kvm_run *run,
         break;
     case KVM_EXIT_KAFL_PERSIST_PAGE_PAST_SNAPSHOT:
         handle_hypercall_kafl_persist_page_past_snapshot(run, cpu, arg);
+        ret = 0;
+        break;
+    case KVM_EXIT_KAFL_PMB_CHECKPOINT:
+        handle_hypercall_kafl_pmb_checkpoint(run, cpu, arg);
+        ret = 0;
+        break;
+    case KVM_EXIT_KAFL_PMB_EXECUTOR_RESULT:
+        handle_hypercall_kafl_pmb_executor_result(run, cpu, arg);
+        ret = 0;
+        break;
+    case KVM_EXIT_KAFL_PMB_EVENT:
+        handle_hypercall_kafl_pmb_event(run, cpu, arg);
         ret = 0;
         break;
     }

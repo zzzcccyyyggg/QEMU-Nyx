@@ -44,13 +44,23 @@ extern int kvm_nyx_put_tsc_value(CPUState *cs, uint64_t data);
 
 static void set_tsc_value(nyx_device_state_t *self, bool tmp_snapshot)
 {
+    CPUState *cpu;
+    uint64_t fallback_tsc;
+
     if (self->incremental_mode) {
         assert(self->tsc_value_incremental);
-        assert(kvm_nyx_put_tsc_value(qemu_get_cpu(0), self->tsc_value_incremental) ==
-               0);
+        fallback_tsc = self->tsc_value_incremental;
     } else {
         assert(self->tsc_value);
-        assert(kvm_nyx_put_tsc_value(qemu_get_cpu(0), self->tsc_value) == 0);
+        fallback_tsc = self->tsc_value;
+    }
+
+    CPU_FOREACH(cpu) {
+        X86CPU      *x86_cpu = X86_CPU(cpu);
+        CPUX86State *env     = &x86_cpu->env;
+        uint64_t     tsc     = env->tsc ? env->tsc : fallback_tsc;
+
+        assert(kvm_nyx_put_tsc_value(cpu, tsc) == 0);
     }
 }
 

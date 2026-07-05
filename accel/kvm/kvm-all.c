@@ -2428,14 +2428,19 @@ static void kvm_eat_signals(CPUState *cpu)
 
 #ifdef QEMU_NYX
 // clang-format on
-static int handle_vmware_hypercall(struct kvm_run *run, CPUState *cpu)
+static int handle_vmware_hypercall(struct kvm_run *run, CPUState *cpu,
+                                   uint64_t *decoded_hypercall)
 {
     kvm_arch_get_registers_fast(cpu);
 
     X86CPU      *x86_cpu = X86_CPU(cpu);
     CPUX86State *env     = &x86_cpu->env;
+    uint64_t     hypercall = env->regs[R_EBX] + 100;
 
-    return handle_kafl_hypercall(run, cpu, env->regs[R_EBX] + 100, env->regs[R_ECX]);
+    if (decoded_hypercall) {
+        *decoded_hypercall = hypercall;
+    }
+    return handle_kafl_hypercall(run, cpu, hypercall, env->regs[R_ECX]);
 }
 // clang-format off
 #endif
@@ -2458,6 +2463,7 @@ int kvm_cpu_exec(CPUState *cpu)
 #ifdef QEMU_NYX
     // clang-format on
     static bool timeout_reload_pending = false;
+    bool        nyx_reload_reentry_done = false;
     if (timeout_reload_pending) {
         synchronization_lock_timeout_found();
     }
@@ -2468,6 +2474,10 @@ int kvm_cpu_exec(CPUState *cpu)
 
     do {
         MemTxAttrs attrs;
+#ifdef QEMU_NYX
+        uint64_t nyx_vmware_hypercall = 0;
+        bool     nyx_vmware_hypercall_valid = false;
+#endif
 
         if (cpu->vcpu_dirty) {
             kvm_arch_put_registers(cpu, KVM_PUT_RUNTIME_STATE);
@@ -2592,7 +2602,8 @@ int kvm_cpu_exec(CPUState *cpu)
                 *((uint32_t *)((uint8_t *)run + run->io.data_offset)) == 0x8080801f)
             {
                 assert(kvm_state->nyx_no_pt_mode);
-                ret = handle_vmware_hypercall(run, cpu);
+                ret = handle_vmware_hypercall(run, cpu, &nyx_vmware_hypercall);
+                nyx_vmware_hypercall_valid = true;
                 break;
             }
 // clang-format off
@@ -2816,7 +2827,31 @@ int kvm_cpu_exec(CPUState *cpu)
             }
         }
         if (reload_request_exists(GET_GLOBAL_STATE()->reload_state)) {
+            if (GET_GLOBAL_STATE()->reload_state->current_request ==
+                    REQUEST_SAVE_SNAPSHOT_ROOT_CONTINUE &&
+                !nyx_reload_reentry_done)
+            {
+                fprintf(stderr,
+                        "[PMB-NYX-HOST] PMB_ROOT_REENTER_KVM_TO_COMPLETE_IO\n");
+                fflush(stderr);
+                nyx_reload_reentry_done = true;
+                atomic_set(&cpu->exit_request, 1);
+                ret = 0;
+                continue;
+            }
             break;
+        }
+        if (ret == 0 && nyx_vmware_hypercall_valid &&
+            (nyx_vmware_hypercall == KVM_EXIT_KAFL_PMB_CHECKPOINT ||
+             nyx_vmware_hypercall == KVM_EXIT_KAFL_PMB_EXECUTOR_RESULT ||
+             nyx_vmware_hypercall == KVM_EXIT_KAFL_PMB_EVENT))
+        {
+            fprintf(stderr,
+                    "[PMB-NYX-HOST] PMB_REENTER_KVM_TO_COMPLETE_IO hypercall=%lu\n",
+                    nyx_vmware_hypercall);
+            fflush(stderr);
+            atomic_set(&cpu->exit_request, 1);
+            continue;
         }
 // clang-format off
 #endif
